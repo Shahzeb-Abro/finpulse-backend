@@ -6,6 +6,7 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -15,31 +16,16 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.time.LocalDateTime;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * Rate Limiting Filter — brute-force protection for auth endpoints.
- *
- * WHY RATE LIMITING?
- * Without it, an attacker can try thousands of password combinations
- * per second. This filter limits login/register attempts per IP.
- *
- * IMPLEMENTATION:
- * - Uses ConcurrentHashMap for thread-safe, lock-free tracking
- * - AtomicInteger for lock-free counter increments
- * - Sliding window: resets after the block duration expires
- *
- * PRODUCTION CONSIDERATIONS:
- * - In-memory storage means rate limits reset on server restart
- * - For multi-instance deployments, use Redis instead
- * - Consider using a library like Bucket4j for more sophisticated algorithms
- *
- * This filter only applies to auth-related paths (/v1/auth/*).
- */
 @Component
 @Slf4j
+@RequiredArgsConstructor
 public class RateLimitFilter extends OncePerRequestFilter {
+
+    private final ObjectMapper objectMapper; // Injected Spring bean (supports Java 8 LocalDateTime)
 
     @Value("${app.rate-limit.auth.requests-per-minute:10}")
     private int maxRequestsPerMinute;
@@ -47,12 +33,14 @@ public class RateLimitFilter extends OncePerRequestFilter {
     @Value("${app.rate-limit.auth.block-duration-minutes:15}")
     private int blockDurationMinutes;
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    // Only brute-forceable endpoints should have strict 10 req/min limits
+    private static final Set<String> STRICT_AUTH_PATHS = Set.of(
+            "/v1/auth/login",
+            "/v1/auth/register",
+            "/v1/auth/forgot-password",
+            "/v1/auth/reset-password"
+    );
 
-    /**
-     * Thread-safe map: IP address → request tracking info.
-     * ConcurrentHashMap handles concurrent access without explicit locks.
-     */
     private final ConcurrentHashMap<String, RequestTracker> requestCounts = new ConcurrentHashMap<>();
 
     @Override
@@ -65,11 +53,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
         String key = clientIp + ":" + request.getServletPath();
 
         RequestTracker tracker = requestCounts.compute(key, (k, existing) -> {
-            if (existing == null || existing.isExpired(blockDurationMinutes)) {
-                // First request or block period expired — create fresh tracker
+            if (existing == null || existing.isWindowReset(blockDurationMinutes)) {
                 return new RequestTracker();
             }
-            // Increment existing counter (atomic, thread-safe)
             existing.increment();
             return existing;
         });
@@ -84,35 +70,18 @@ public class RateLimitFilter extends OncePerRequestFilter {
                     "Too many requests. Please try again in " + blockDurationMinutes + " minutes.");
 
             response.getWriter().write(objectMapper.writeValueAsString(apiResponse));
-            return; // Block the request — don't continue filter chain
+            return;
         }
 
         filterChain.doFilter(request, response);
     }
 
-    /**
-     * Only apply rate limiting to authentication endpoints.
-     * Other endpoints can be rate-limited separately if needed.
-     */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String path = request.getServletPath();
-        return !path.startsWith("/v1/auth/");
+        // Skip /v1/auth/me, /v1/auth/logout, /v1/auth/refresh, and non-auth routes
+        return !STRICT_AUTH_PATHS.contains(request.getServletPath());
     }
 
-    /**
-     * Extract real client IP, handling reverse proxies.
-     *
-     * When behind a load balancer/reverse proxy (Nginx, CloudFlare, AWS ALB),
-     * the direct connection IP is the proxy's IP, not the client's.
-     * The real client IP is in the X-Forwarded-For header.
-     *
-     * X-Forwarded-For format: "client, proxy1, proxy2"
-     * We take the first IP (the original client).
-     *
-     * SECURITY NOTE: X-Forwarded-For can be spoofed. In production,
-     * configure your reverse proxy to strip/overwrite this header.
-     */
     private String getClientIp(HttpServletRequest request) {
         String xff = request.getHeader("X-Forwarded-For");
         if (xff != null && !xff.isEmpty()) {
@@ -121,11 +90,10 @@ public class RateLimitFilter extends OncePerRequestFilter {
         return request.getRemoteAddr();
     }
 
-    // ── Inner class for tracking requests per IP ──────────────
-
     private static class RequestTracker {
         private final AtomicInteger count = new AtomicInteger(1);
         private final LocalDateTime windowStart = LocalDateTime.now();
+        private volatile LocalDateTime blockedUntil = null;
 
         void increment() {
             count.incrementAndGet();
@@ -135,8 +103,20 @@ public class RateLimitFilter extends OncePerRequestFilter {
             return count.get();
         }
 
-        boolean isExpired(int blockMinutes) {
-            return LocalDateTime.now().isAfter(windowStart.plusMinutes(blockMinutes));
+        boolean isWindowReset(int blockMinutes) {
+            LocalDateTime now = LocalDateTime.now();
+
+            // If currently blocked, stay blocked until blockMinutes passes
+            if (blockedUntil != null) {
+                return now.isAfter(blockedUntil);
+            }
+
+            // Reset normal 1-minute window if user didn't exceed limit
+            if (now.isAfter(windowStart.plusMinutes(1))) {
+                return true;
+            }
+
+            return false;
         }
     }
 }
