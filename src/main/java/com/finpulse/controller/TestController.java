@@ -1,5 +1,6 @@
 package com.finpulse.controller;
 
+import com.finpulse.enums.EmailTemplates;
 import com.finpulse.util.EmailService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Profile;
@@ -20,7 +21,7 @@ public class TestController {
     public void sendWelcomeEmail() {
         emailService.sendTemplatedEmail(
                 "shahzebaliabro12345@gmail.com",
-                "WELCOME",
+                EmailTemplates.WELCOME.name(),
                 Map.of("name", "Shahzeb")
         );
     }
