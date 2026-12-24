@@ -1,11 +1,14 @@
 package com.finpulse.service;
 
 import com.finpulse.config.security.UserPrincipal;
+import com.finpulse.dto.request.ChangePasswordRequestDto;
 import com.finpulse.dto.request.LoginRequest;
 import com.finpulse.dto.request.RegisterRequest;
+import com.finpulse.dto.response.ApiResponse;
 import com.finpulse.dto.response.AuthResponse;
 import com.finpulse.entity.User;
 import com.finpulse.enums.AuthProvider;
+import com.finpulse.enums.EmailTemplates;
 import com.finpulse.enums.Role;
 import com.finpulse.exception.AuthenticationException;
 import com.finpulse.exception.ResourceAlreadyExistsException;
@@ -17,6 +20,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -37,37 +42,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-/**
- * Authentication Service — the BRAIN of our auth system.
- *
- * This service orchestrates all authentication operations:
- * 1. REGISTER: Create new local accounts
- * 2. LOGIN:    Authenticate with email/password
- * 3. REFRESH:  Exchange a refresh token for new access token
- * 4. LOGOUT:   Invalidate tokens (clear cookies + DB)
- *
- * SECURITY PRINCIPLES APPLIED:
- *
- * 1. PASSWORD NEVER STORED IN PLAIN TEXT
- *    BCrypt hashes the password before storing. Even if the DB is compromised,
- *    passwords can't be reversed.
- *
- * 2. REFRESH TOKEN ROTATION
- *    Each refresh generates a NEW refresh token and invalidates the old one.
- *    If a token is stolen, the attacker gets one use before it's rotated.
- *
- * 3. REFRESH TOKEN HASH IN DB
- *    We store a SHA-256 hash of the refresh token, not the token itself.
- *    Even if the DB is breached, the attacker can't use the hashes.
- *
- * 4. SERVER-SIDE TOKEN INVALIDATION
- *    On logout, we clear the refresh token hash from the DB.
- *    Even if the JWT hasn't expired, the refresh token can't be used.
- *
- * 5. GENERIC ERROR MESSAGES
- *    Login failures always say "Invalid credentials" — never revealing
- *    whether the email or password was wrong (prevents enumeration).
- */
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -87,20 +61,7 @@ public class AuthService {
     @Value("${app.backend.url}")
     private String applicationUrl;
 
-    // ═══════════════════════════════════════════════════════════
-    //  REGISTER
-    // ═══════════════════════════════════════════════════════════
 
-    /**
-     * Registers a new local user.
-     *
-     * Flow:
-     * 1. Check if email already exists
-     * 2. Hash the password with BCrypt
-     * 3. Create user with ROLE_USER
-     * 4. Generate JWT tokens
-     * 5. Set cookies and return user info
-     */
     @Transactional
     public AuthResponse register(RegisterRequest request, HttpServletResponse response) {
 
@@ -130,7 +91,7 @@ public class AuthService {
 
         emailService.sendTemplatedEmail(
                 user.getEmail(),
-                "EMAIL_VERIFICATION",
+                EmailTemplates.EMAIL_VERIFICATION.name(),
                 Map.of(
                         "name", user.getFullName(),
                         "verifyLink", verifyLink,
@@ -142,24 +103,6 @@ public class AuthService {
         return authenticateAndRespond(user, response, "Registration successful");
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  LOGIN
-    // ═══════════════════════════════════════════════════════════
-
-    /**
-     * Authenticates a user with email + password.
-     *
-     * Flow:
-     * 1. AuthenticationManager delegates to DaoAuthenticationProvider
-     * 2. DaoAuthenticationProvider calls CustomUserDetailsService.loadUserByUsername()
-     * 3. It loads the user from DB and compares BCrypt password hash
-     * 4. If valid → returns Authentication object with UserPrincipal
-     * 5. If invalid → throws AuthenticationException
-     * 6. We generate JWTs and set cookies
-     *
-     * The try-catch wraps Spring's AuthenticationException (from spring-security)
-     * and converts it to our custom AuthenticationException for consistent error handling.
-     */
     @Transactional
     public AuthResponse login(LoginRequest request, HttpServletResponse response) {
         try {
@@ -192,27 +135,6 @@ public class AuthService {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  REFRESH TOKEN
-    // ═══════════════════════════════════════════════════════════
-
-    /**
-     * Exchanges a valid refresh token for new access + refresh tokens.
-     *
-     * REFRESH TOKEN ROTATION:
-     * Every refresh request generates a NEW refresh token and invalidates
-     * the old one. This limits the damage from token theft:
-     *
-     * - Attacker steals refresh token
-     * - Attacker uses it → gets new tokens, old one invalidated
-     * - Real user tries to use old token → FAILS
-     * - User is forced to re-login → attacker's tokens become useless
-     *
-     * WHY VERIFY HASH IN DB?
-     * Even though the JWT signature proves the token is authentic,
-     * we also check the DB hash to ensure the token hasn't been revoked
-     * (e.g., after logout or a previous rotation).
-     */
     @Transactional
     public AuthResponse refreshToken(String refreshToken, HttpServletResponse response) {
 
@@ -248,19 +170,6 @@ public class AuthService {
         return authenticateAndRespond(user, response, "Token refreshed successfully");
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  LOGOUT
-    // ═══════════════════════════════════════════════════════════
-
-    /**
-     * Logs out the user by:
-     * 1. Clearing refresh token hash from DB (server-side invalidation)
-     * 2. Deleting token cookies (client-side cleanup)
-     *
-     * Even if an old access token is still valid (not expired),
-     * it will expire within 15 minutes. The refresh token is
-     * immediately invalidated, so no new access tokens can be obtained.
-     */
     @Transactional
     public void logout(Long userId, HttpServletResponse response) {
         userRepository.clearRefreshToken(userId);
@@ -268,15 +177,7 @@ public class AuthService {
         log.info("User logged out: userId={}", userId);
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  HELPER METHODS
-    // ═══════════════════════════════════════════════════════════
 
-    /**
-     * Common logic for all auth flows: generate tokens + set cookies + build response.
-     *
-     * Used by register, login, and refresh to avoid code duplication.
-     */
     private AuthResponse authenticateAndRespond(User user, HttpServletResponse response, String message) {
 
         Set<String> roles = user.getRoles().stream()
@@ -309,20 +210,6 @@ public class AuthService {
                 .build();
     }
 
-    /**
-     * Hashes a token using SHA-256.
-     *
-     * WHY HASH THE REFRESH TOKEN?
-     * If an attacker gets read access to the database, they'd see
-     * refresh tokens in plain text and could impersonate any user.
-     * By storing only the hash, a DB breach doesn't compromise tokens.
-     *
-     * SHA-256 is perfect here (vs BCrypt) because:
-     * - Refresh tokens are high-entropy (random-looking JWTs)
-     * - No risk of dictionary/rainbow table attacks
-     * - SHA-256 is fast — we need to hash on every request
-     * - BCrypt's slowness would add unnecessary latency
-     */
     private String hashToken(String token) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -362,7 +249,7 @@ public class AuthService {
 
         emailService.sendTemplatedEmail(
                 user.getEmail(),
-                "EMAIL_VERIFICATION",
+                EmailTemplates.EMAIL_VERIFICATION.name(),
                 Map.of(
                         "name", user.getFullName(),
                         "verifyLink", verifyLink,
@@ -371,5 +258,32 @@ public class AuthService {
         );
 
         log.info("Verification email resent for user: {}", user.getEmail());
+    }
+
+    public ResponseEntity<ApiResponse<Void>> changePassword(UserPrincipal userPrincipal, ChangePasswordRequestDto request) {
+        User user = userRepository.findById(userPrincipal.getId())
+                .orElseThrow();
+
+        if (!passwordEncoder.matches(request.getCurrentPassword(), user.getPassword())) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(ApiResponse.error("Current password is incorrect"));
+        }
+
+        if (request.getNewPassword().equals(request.getCurrentPassword())) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(ApiResponse.error("New password cannot be the same as the current password"));
+        }
+
+        user.setPassword(passwordEncoder.encode(request.getNewPassword()));
+        user.setPasswordChangedAt(Instant.now());
+        userRepository.save(user);
+
+        log.info("Password changed for user: {}", user.getEmail());
+
+        emailService.sendTemplatedEmail(
+                user.getEmail(),
+                EmailTemplates.PASSWORD_CHANGED_NOTIFICATION.name(),
+                Map.of("name", user.getFullName(), "changedAt", Instant.now())
+        );
+
+        return ResponseEntity.ok().body(ApiResponse.success("Password changed successfully"));
     }
 }

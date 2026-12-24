@@ -3,6 +3,7 @@ package com.finpulse.service;
 import com.finpulse.dto.request.ForgotPasswordRequest;
 import com.finpulse.dto.request.ResetPasswordRequest;
 import com.finpulse.entity.User;
+import com.finpulse.enums.EmailTemplates;
 import com.finpulse.repository.UserRepository;
 import com.finpulse.util.EmailService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -39,7 +40,7 @@ public class PasswordResetService {
 
                 emailService.sendTemplatedEmail(
                         user.getEmail(),
-                        "PASSWORD_RESET",
+                        EmailTemplates.PASSWORD_RESET.name(),
                         Map.of(
                                 "name", user.getFullName(),
                                 "resetLink", resetLink,
@@ -63,7 +64,7 @@ public class PasswordResetService {
 
         emailService.sendTemplatedEmail(
                 user.getEmail(),
-                "PASSWORD_CHANGED_NOTIFICATION",
+                EmailTemplates.PASSWORD_CHANGED_NOTIFICATION.name(),
                 Map.of("name", user.getFullName(), "changedAt", Instant.now())
         );
     }
